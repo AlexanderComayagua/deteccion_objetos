@@ -1,9 +1,8 @@
-import av
 import cv2
 import numpy as np
 import streamlit as st
+import streamlit.components.v1 as components
 from ultralytics import YOLO
-from streamlit_webrtc import webrtc_streamer, WebRtcMode, RTCConfiguration
 
 st.set_page_config(
     page_title="Detección de Objetos con Visión Artificial - YOLOv11",
@@ -47,79 +46,7 @@ COLORES = {i: tuple(int(c) for c in rng.integers(60, 235, 3)) for i in range(80)
 
 @st.cache_resource
 def cargar_modelo():
-    # YOLO11n (~5.4 MB) se descarga automáticamente y corre fluido en CPU de Streamlit Cloud
     return YOLO("yolo11n.pt")
-
-def calcular_iou(boxA, boxB):
-    xA = max(boxA[0], boxB[0])
-    yA = max(boxA[1], boxB[1])
-    xB = min(boxA[2], boxB[2])
-    yB = min(boxA[3], boxB[3])
-    inter = max(0, xB - xA) * max(0, yB - yA)
-    areaA = max(1, (boxA[2] - boxA[0]) * (boxA[3] - boxA[1]))
-    areaB = max(1, (boxB[2] - boxB[0]) * (boxB[3] - boxB[1]))
-    return inter / float(areaA + areaB - inter)
-
-class EstabilizadorDetecciones:
-    def __init__(self, max_perdidos=2, min_apariciones=2):
-        self.tracks = []
-        self.max_perdidos = max_perdidos
-        self.min_apariciones = min_apariciones
-
-    def actualizar(self, detecciones_frame):
-        usados = set()
-        for track in self.tracks:
-            mejor_iou = 0.25
-            mejor_idx = -1
-            for idx, det in enumerate(detecciones_frame):
-                if idx in usados:
-                    continue
-                iou = calcular_iou(track['box'], det['box'])
-                if iou > mejor_iou:
-                    mejor_iou = iou
-                    mejor_idx = idx
-            if mejor_idx != -1:
-                usados.add(mejor_idx)
-                det = detecciones_frame[mejor_idx]
-                track['box'] = (0.70 * np.array(det['box']) + 0.30 * np.array(track['box'])).astype(int)
-                track['historial'].append((det['clase_en'], det['id_clase'], det['conf']))
-                if len(track['historial']) > 5:
-                    track['historial'].pop(0)
-                track['perdidos'] = 0
-                track['hits'] += 1
-            else:
-                track['perdidos'] += 1
-
-        for idx, det in enumerate(detecciones_frame):
-            if idx not in usados:
-                hits_iniciales = 2 if (det['clase_en'] in OBJETOS_MANO and det['conf'] >= 36.0) else 1
-                self.tracks.append({
-                    'box': np.array(det['box'], dtype=int),
-                    'historial': [(det['clase_en'], det['id_clase'], det['conf'])],
-                    'perdidos': 0,
-                    'hits': hits_iniciales
-                })
-
-        self.tracks = [t for t in self.tracks if t['perdidos'] <= self.max_perdidos]
-
-        estables = []
-        for t in self.tracks:
-            if t['hits'] < self.min_apariciones:
-                continue
-            puntajes = {}
-            id_por_clase = {}
-            for cls, cid, c in t['historial']:
-                puntajes[cls] = puntajes.get(cls, 0.0) + c
-                id_por_clase[cls] = cid
-            clase_ganadora = max(puntajes, key=puntajes.get)
-            confs = [c for cls, _, c in t['historial'] if cls == clase_ganadora]
-            estables.append({
-                'box': tuple(int(v) for v in t['box']),
-                'clase_en': clase_ganadora,
-                'id_clase': id_por_clase[clase_ganadora],
-                'conf': sum(confs) / len(confs)
-            })
-        return estables
 
 def dibujar_etiqueta(img, texto, x1, y1, color):
     h, w = img.shape[:2]
@@ -128,7 +55,7 @@ def dibujar_etiqueta(img, texto, x1, y1, color):
     cv2.rectangle(img, (x1, y_top), (min(w, x1 + tw + 8), y_top + th + 8), color, -1)
     cv2.putText(img, texto, (x1 + 4, y_top + th + 3), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 2)
 
-def detectar_objetos(frame_bgr, modelo, conf_general, conf_mano, estabilizador=None):
+def detectar_objetos(frame_bgr, modelo, conf_general, conf_mano):
     img = frame_bgr.copy()
     h, w = img.shape[:2]
 
@@ -141,7 +68,7 @@ def detectar_objetos(frame_bgr, modelo, conf_general, conf_mano, estabilizador=N
         verbose=False
     )[0]
 
-    candidatos = []
+    detecciones = []
     for box in resultados.boxes:
         conf_raw = float(box.conf[0])
         id_clase = int(box.cls[0])
@@ -158,16 +85,14 @@ def detectar_objetos(frame_bgr, modelo, conf_general, conf_mano, estabilizador=N
                 continue
 
         x1, y1, x2, y2 = box.xyxy[0].cpu().numpy().astype(int)
-        candidatos.append({
+        detecciones.append({
             'box': (int(x1), int(y1), int(x2), int(y2)),
             'clase_en': clase_en,
             'id_clase': id_clase,
             'conf': conf_raw * 100.0
         })
 
-    detecciones = estabilizador.actualizar(candidatos) if estabilizador is not None else candidatos
     conteo_clases = {}
-
     for det in detecciones:
         x1, y1, x2, y2 = det['box']
         clase_en = det['clase_en']
@@ -193,42 +118,162 @@ def detectar_objetos(frame_bgr, modelo, conf_general, conf_mano, estabilizador=N
     return img, len(detecciones), conteo_clases
 
 st.title("Detección de Objetos con Visión Artificial")
-st.caption("Modelo YOLOv11 (80 clases COCO) desplegado en Streamlit Community Cloud")
+st.caption("Cristopher Alexander Flores Miranda")
 
 modelo = cargar_modelo()
 
-with st.sidebar:
-    st.header("Configuración del Modelo")
-    conf_general = st.slider("Confianza objetos generales", 0.20, 0.85, 0.38, 0.02)
-    conf_mano = st.slider("Confianza objetos pequeños (celular, taza)", 0.15, 0.70, 0.24, 0.02)
+# Parámetros fijos (sin barra lateral)
+conf_general = 0.38
+conf_mano = 0.24
 
 tab_vivo, tab_foto = st.tabs(["Cámara en Vivo (Tiempo Real)", "Captura / Subir Imagen"])
 
 with tab_vivo:
-    st.info("Presiona **START** y concede permisos de cámara en el navegador.")
-    estabilizador_sesion = EstabilizadorDetecciones(max_perdidos=2, min_apariciones=2)
+    st.info("Haz clic en **Iniciar Cámara** para detectar objetos en tiempo real.")
+    components.html(
+        """
+        <div style="text-align:center;font-family:sans-serif;color:#fff;">
+          <button id="btnCam" style="padding:10px 22px;font-size:15px;background:#1f77b4;color:#fff;border:none;border-radius:6px;cursor:pointer;margin-bottom:8px;">
+            Iniciar Cámara
+          </button>
+          <p id="status" style="color:#ffd166;font-size:13px;margin:4px 0 10px 0;">Preparando entorno...</p>
+          <div style="position:relative;display:inline-block;max-width:100%;">
+            <video id="vid" autoplay playsinline muted style="width:640px;max-width:100%;border-radius:8px;transform:scaleX(-1);background:#111;display:block;"></video>
+            <canvas id="canvas" style="position:absolute;top:0;left:0;width:100%;height:100%;pointer-events:none;"></canvas>
+          </div>
+        </div>
 
-    def video_frame_callback(frame: av.VideoFrame) -> av.VideoFrame:
-        img = frame.to_ndarray(format="bgr24")
-        img = cv2.flip(img, 1)
-        img_proc, _, _ = detectar_objetos(
-            img,
-            modelo,
-            conf_general,
-            conf_mano,
-            estabilizador=estabilizador_sesion
-        )
-        return av.VideoFrame.from_ndarray(img_proc, format="bgr24")
+        <script src="https://unpkg.com/@tensorflow/tfjs@4.17.0/dist/tf.min.js"></script>
+        <script src="https://unpkg.com/@tensorflow-models/coco-ssd@2.2.3/dist/coco-ssd.min.js"></script>
+        <script>
+          const TRADUCCION = {
+            'person': 'Persona', 'bicycle': 'Bicicleta', 'car': 'Auto', 'motorcycle': 'Moto',
+            'airplane': 'Avion', 'bus': 'Autobus', 'train': 'Tren', 'truck': 'Camion',
+            'boat': 'Barco', 'traffic light': 'Semaforo', 'fire hydrant': 'Hidrante',
+            'stop sign': 'Senal de alto', 'parking meter': 'Parquimetro', 'bench': 'Banca',
+            'bird': 'Pajaro', 'cat': 'Gato', 'dog': 'Perro', 'horse': 'Caballo',
+            'sheep': 'Oveja', 'cow': 'Vaca', 'elephant': 'Elefante', 'bear': 'Oso',
+            'zebra': 'Cebra', 'giraffe': 'Jirafa', 'backpack': 'Mochila', 'umbrella': 'Paraguas',
+            'handbag': 'Bolso', 'tie': 'Corbata', 'suitcase': 'Maleta', 'frisbee': 'Frisbee',
+            'skis': 'Esquis', 'snowboard': 'Snowboard', 'sports ball': 'Pelota',
+            'kite': 'Cometa', 'baseball bat': 'Bate', 'baseball glove': 'Guante de beisbol',
+            'skateboard': 'Patineta', 'surfboard': 'Tabla de surf', 'tennis racket': 'Raqueta',
+            'bottle': 'Botella', 'wine glass': 'Copa', 'cup': 'Taza', 'fork': 'Tenedor',
+            'knife': 'Cuchillo', 'spoon': 'Cuchara', 'bowl': 'Tazon', 'banana': 'Banano',
+            'apple': 'Manzana', 'sandwich': 'Sandwich', 'orange': 'Naranja', 'broccoli': 'Brocoli',
+            'carrot': 'Zanahoria', 'hot dog': 'Hot dog', 'pizza': 'Pizza', 'donut': 'Dona',
+            'cake': 'Pastel', 'chair': 'Silla', 'couch': 'Sofa', 'potted plant': 'Planta',
+            'bed': 'Cama', 'dining table': 'Mesa', 'toilet': 'Inodoro', 'tv': 'Televisor',
+            'laptop': 'Laptop', 'mouse': 'Mouse', 'remote': 'Control remoto',
+            'keyboard': 'Teclado', 'cell phone': 'Celular', 'microwave': 'Microondas',
+            'oven': 'Horno', 'toaster': 'Tostador', 'sink': 'Lavabo', 'refrigerator': 'Refrigerador',
+            'book': 'Libro', 'clock': 'Reloj', 'vase': 'Florero', 'scissors': 'Tijeras',
+            'teddy bear': 'Peluche', 'hair drier': 'Secadora', 'toothbrush': 'Cepillo'
+          };
 
-    webrtc_streamer(
-        key="yolo-object-detector",
-        mode=WebRtcMode.SENDRECV,
-        rtc_configuration=RTCConfiguration(
-            {"iceServers": [{"urls": ["stun:stun.l.google.com:19302"]}]}
-        ),
-        video_frame_callback=video_frame_callback,
-        media_stream_constraints={"video": {"width": 640, "height": 480}, "audio": False},
-        async_processing=True,
+          const btn = document.getElementById('btnCam');
+          const vid = document.getElementById('vid');
+          const canvas = document.getElementById('canvas');
+          const ctx = canvas.getContext('2d');
+          const status = document.getElementById('status');
+
+          let model = null;
+          let stream = null;
+          let running = false;
+
+          async function loadModel() {
+            if (typeof cocoSsd === 'undefined') {
+              status.style.color = '#ef476f';
+              status.textContent = 'Error: El navegador bloqueó el script externo (revisa conexión o bloqueador).';
+              return;
+            }
+            try {
+              status.textContent = 'Descargando red neuronal (80 clases COCO)...';
+              model = await cocoSsd.load({ base: 'lite_mobilenet_v2' });
+              status.style.color = '#06d6a0';
+              status.textContent = 'Modelo listo. Presiona "Iniciar Cámara".';
+            } catch (err) {
+              status.style.color = '#ef476f';
+              status.textContent = 'Error al cargar el modelo: ' + err.message;
+            }
+          }
+          loadModel();
+
+          async function detectLoop() {
+            if (!running) return;
+            if (vid.readyState >= 2 && vid.videoWidth > 0 && model) {
+              if (canvas.width !== vid.videoWidth) {
+                canvas.width = vid.videoWidth;
+                canvas.height = vid.videoHeight;
+              }
+              try {
+                const preds = await model.detect(vid, 15, 0.35);
+
+                ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+                preds.forEach((p, idx) => {
+                  const [bx, by, bw, bh] = p.bbox;
+                  const x = canvas.width - bx - bw;
+                  const y = by;
+                  const nombre = TRADUCCION[p.class] || p.class;
+                  const conf = Math.round(p.score * 100);
+                  const color = `hsl(${(idx * 67) % 360}, 80%, 50%)`;
+                  const label = `${nombre} (${conf}%)`;
+
+                  ctx.strokeStyle = color;
+                  ctx.lineWidth = 3;
+                  ctx.strokeRect(x, y, bw, bh);
+
+                  ctx.font = 'bold 15px sans-serif';
+                  const tw = ctx.measureText(label).width;
+                  const yTop = Math.max(0, y - 24);
+                  ctx.fillStyle = color;
+                  ctx.fillRect(x, yTop, tw + 12, 24);
+                  ctx.fillStyle = '#ffffff';
+                  ctx.fillText(label, x + 6, yTop + 17);
+                });
+
+                ctx.fillStyle = 'rgba(15, 20, 28, 0.8)';
+                ctx.fillRect(0, 0, canvas.width, 30);
+                ctx.fillStyle = '#ffffff';
+                ctx.font = 'bold 15px sans-serif';
+                ctx.fillText(`Objetos detectados: ${preds.length}`, 10, 20);
+              } catch (e) {
+                status.textContent = 'Error en inferencia: ' + e.message;
+              }
+            }
+            requestAnimationFrame(detectLoop);
+          }
+
+          btn.onclick = async () => {
+            if (!running) {
+              try {
+                stream = await navigator.mediaDevices.getUserMedia({ video: true, audio: false });
+                vid.srcObject = stream;
+                await vid.play();
+                running = true;
+                btn.textContent = 'Detener Cámara';
+                btn.style.background = '#d9534f';
+                if (model) {
+                  status.textContent = 'Detección en vivo activa';
+                }
+                detectLoop();
+              } catch (e) {
+                status.textContent = 'Error al acceder a la cámara: ' + e.message;
+              }
+            } else {
+              running = false;
+              if (stream) stream.getTracks().forEach(t => t.stop());
+              vid.srcObject = null;
+              ctx.clearRect(0, 0, canvas.width, canvas.height);
+              btn.textContent = 'Iniciar Cámara';
+              btn.style.background = '#1f77b4';
+              status.textContent = 'Cámara detenida';
+            }
+          };
+        </script>
+        """,
+        height=560,
     )
 
 with tab_foto:
